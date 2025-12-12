@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Hand Tracking Cube Game</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #222; font-family: sans-serif; }
+        #video-container { position: absolute; top: 0; left: 0; width: 320px; height: 240px; z-index: 2; border: 2px solid white; transform: scaleX(-1); }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        #instruction { position: absolute; top: 10px; width: 100%; text-align: center; color: white; pointer-events: none; z-index: 10; text-shadow: 1px 1px 2px black; }
+        #loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #00ff00; font-size: 24px; z-index: 20; }
+    </style>
+</head>
+<body>
+
+    <div id="instruction">
+        <h2>🖐 Pinch Index & Thumb to Grab Cubes</h2>
+    </div>
+    <div id="loading">Loading AI Model...</div>
+
+    <!-- Small preview of the camera -->
+    <div id="video-container">
+        <video id="input_video" autoplay playsinline></video>
+    </div>
+
+    <!-- Libraries -->
+    <!-- Three.js -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+            }
+        }
+    </script>
+
+    <!-- MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import * as CANNON from 'cannon-es';
+
+        // --- Configuration ---
+        const CAM_WIDTH = 1280;
+        const CAM_HEIGHT = 720;
+        const PHYSICS_DT = 1 / 60;
+
+        // --- Globals ---
+        let scene, camera, renderer, world;
+        let cubes = []; // Stores { mesh, body }
+        let handJoints = []; // Visual skeleton meshes
+        let handBones = []; // Visual lines connecting joints
+        
+        // Physics for Hand
+        let handBody; 
+        let jointConstraint = null; // The constraint when holding an object
+        let isPinching = false;
+        
+        // --- Initialization ---
+        async function init() {
+            // 1. Setup Three.js
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x333333);
+
+            camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.set(0, 5, 10);
+            camera.lookAt(0, 0, 0);
+
+            // Lights
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            dirLight.position.set(5, 10, 7);
+            dirLight.castShadow = true;
+            scene.add(dirLight);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+
+            // 2. Setup Cannon-es (Physics)
+            world = new CANNON.World();
+            world.gravity.set(0, -9.82, 0);
+            
+            // Physics Materials
+            const defaultMaterial = new CANNON.Material('default');
+            const defaultContactMaterial = new CANNON.ContactMaterial(defaultMaterial, defaultMaterial, {
+                friction: 0.4,
+                restitution: 0.2,
+            });
+            world.addContactMaterial(defaultContactMaterial);
+
+            // Floor
+            const floorGeo = new THREE.PlaneGeometry(20, 20);
+            const floorMat = new THREE.MeshStandardMaterial({ color: 0x444444, side: THREE.DoubleSide });
+            const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+            floorMesh.rotation.x = -Math.PI / 2;
+            floorMesh.receiveShadow = true;
+            scene.add(floorMesh);
+
+            const floorBody = new CANNON.Body({
+                type: CANNON.Body.STATIC,
+                shape: new CANNON.Plane(),
+                material: defaultMaterial
+            });
+            floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+            world.addBody(floorBody);
+
+            // 3. Create Cubes
+            for (let i = 0; i < 5; i++) {
+                createCube(
+                    (Math.random() - 0.5) * 4, 
+                    2 + i * 2, 
+                    (Math.random() - 0.5) * 2
+                );
+            }
+
+            // 4. Create Hand Physics Body (Kinematic - controlled by code, not gravity)
+            const handShape = new CANNON.Sphere(0.2);
+            handBody = new CANNON.Body({
+                mass: 0, // 0 mass + KINEMATIC type makes it static but movable via position
+                type: CANNON.Body.KINEMATIC,
+                position: new CANNON.Vec3(0, 2, 0),
+                material: defaultMaterial
+            });
+            handBody.collisionFilterGroup = 2; // Don't collide with cubes normally to avoid chaos
+            handBody.collisionFilterMask = 2; 
+            world.addBody(handBody);
+
+            // 5. Create Hand Visual Skeleton
+            createHandSkeleton();
+
+            // 6. Start Rendering
+            animate();
+            
+            // 7. Initialize MediaPipe
+            initMediaPipe();
+        }
+
+        function createCube(x, y, z) {
+            const size = 1;
+            const geo = new THREE.BoxGeometry(size, size, size);
+            const mat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+
+            const shape = new CANNON.Box(new CANNON.Vec3(size/2, size/2, size/2));
+            const body = new CANNON.Body({
+                mass: 1,
+                position: new CANNON.Vec3(x, y, z),
+                shape: shape
+            });
+            world.addBody(body);
+
+            cubes.push({ mesh, body });
+        }
+
+        function createHandSkeleton() {
+            // Joints (spheres)
+            const jointGeo = new THREE.SphereGeometry(0.1, 8, 8);
+            const jointMat = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+            
+            // Create 21 joints (standard MediaPipe hand)
+            for (let i = 0; i < 21; i++) {
+                const mesh = new THREE.Mesh(jointGeo, jointMat);
+                scene.add(mesh);
+                handJoints.push(mesh);
+            }
+
+            // Bones (Cylinders or Lines) - We'll just define connections
+            // Standard connections
+            const connections = [
+                [0,1],[1,2],[2,3],[3,4], // Thumb
+                [0,5],[5,6],[6,7],[7,8], // Index
+                [0,9],[9,10],[10,11],[11,12], // Middle
+                [0,13],[13,14],[14,15],[15,16], // Ring
+                [0,17],[17,18],[18,19],[19,20], // Pinky
+                [5,9],[9,13],[13,17] // Palm
+            ];
+
+            const boneMat = new THREE.LineBasicMaterial({ color: 0xffffff });
+            
+            connections.forEach(pair => {
+                const geometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,0)]);
+                const line = new THREE.Line(geometry, boneMat);
+                scene.add(line);
+                handBones.push({ line, indices: pair });
+            });
+
+            // Special Cursor (The Pinch Point)
+            const cursorGeo = new THREE.SphereGeometry(0.15, 16, 16);
+            const cursorMat = new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0.8 });
+            const cursorMesh = new THREE.Mesh(cursorGeo, cursorMat);
+            // We attach this mesh to the physics handBody position in the loop
+            cursorMesh.userData.isCursor = true;
+            scene.add(cursorMesh);
+            handBody.visualMesh = cursorMesh;
+        }
+
+        // --- MediaPipe Logic ---
+        function initMediaPipe() {
+            const videoElement = document.getElementById('input_video');
+            
+            const hands = new Hands({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }});
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(onHandsResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 640,
+                height: 480
+            });
+            cameraUtils.start();
+        }
+
+        function onHandsResults(results) {
+            document.getElementById('loading').style.display = 'none';
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                updateHandSkeleton(landmarks);
+                handleInteraction(landmarks);
+            } else {
+                // Hide hand if not detected
+                 handJoints.forEach(m => m.visible = false);
+                 handBones.forEach(b => b.line.visible = false);
+            }
+        }
+
+        function updateHandSkeleton(landmarks) {
+            // Screen coords to World coords
+            // We map Normalized (0-1) to World X(-5 to 5), Y(0 to 5)
+            // Depth Z is approximated
+            
+            const worldLandmarks = landmarks.map(lm => {
+                // Invert X because camera is mirrored
+                const x = (0.5 - lm.x) * 12; 
+                const y = (1 - lm.y) * 8; 
+                const z = -lm.z * 10; // Optional depth scaling
+                return new THREE.Vector3(x, y, z);
+            });
+
+            // Update Joints
+            worldLandmarks.forEach((pos, i) => {
+                handJoints[i].position.copy(pos);
+                handJoints[i].visible = true;
+            });
+
+            // Update Bones
+            handBones.forEach(bone => {
+                const start = worldLandmarks[bone.indices[0]];
+                const end = worldLandmarks[bone.indices[1]];
+                const positions = new Float32Array([start.x, start.y, start.z, end.x, end.y, end.z]);
+                bone.line.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+                bone.line.visible = true;
+            });
+        }
+
+        function handleInteraction(landmarks) {
+            // 1. Calculate Pinch (Distance between Index Tip [8] and Thumb Tip [4])
+            const thumbTip = handJoints[4].position;
+            const indexTip = handJoints[8].position;
+            const distance = thumbTip.distanceTo(indexTip);
+
+            // Midpoint is our "Cursor"
+            const midpoint = new THREE.Vector3().addVectors(thumbTip, indexTip).multiplyScalar(0.5);
+            
+            // Move physics hand body to this position
+            handBody.position.set(midpoint.x, midpoint.y, midpoint.z);
+            handBody.visualMesh.position.copy(midpoint);
+
+            // Pinch Threshold
+            const pinchThreshold = 0.6; // Tune based on scale
+            
+            if (distance < pinchThreshold) {
+                if (!isPinching) {
+                    isPinching = true;
+                    attemptGrab();
+                    handBody.visualMesh.material.color.set(0xffff00); // Yellow when pinching
+                }
+            } else {
+                if (isPinching) {
+                    isPinching = false;
+                    releaseGrab();
+                    handBody.visualMesh.material.color.set(0xff0000); // Red when idle
+                }
+            }
+        }
+
+        function attemptGrab() {
+            if (jointConstraint) return; // Already holding something
+
+            // Find closest cube
+            let minDist = Infinity;
+            let closestBody = null;
+
+            cubes.forEach(cube => {
+                const dist = handBody.position.distanceTo(cube.body.position);
+                if (dist < 1.5 && dist < minDist) { // Grab radius
+                    minDist = dist;
+                    closestBody = cube.body;
+                }
+            });
+
+            if (closestBody) {
+                // Create a constraint to lock the object to the hand
+                jointConstraint = new CANNON.PointToPointConstraint(
+                    handBody, 
+                    new CANNON.Vec3(0, 0, 0), 
+                    closestBody, 
+                    closestBody.pointToLocalFrame(handBody.position) // Attach at the point of contact roughly
+                );
+                world.addConstraint(jointConstraint);
+            }
+        }
+
+        function releaseGrab() {
+            if (jointConstraint) {
+                world.removeConstraint(jointConstraint);
+                jointConstraint = null;
+            }
+        }
+
+        // --- Main Loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Update Physics
+            world.step(PHYSICS_DT);
+
+            // Sync Visuals with Physics
+            cubes.forEach(cube => {
+                cube.mesh.position.copy(cube.body.position);
+                cube.mesh.quaternion.copy(cube.body.quaternion);
+            });
+
+            renderer.render(scene, camera);
+        }
+
+        // Handle Window Resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        init();
+    </script>
+</body>
+</html>
